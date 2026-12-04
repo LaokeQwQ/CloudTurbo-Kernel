@@ -9,6 +9,6 @@
     "repo": "https://salsa.debian.org/kernel-team/linux.git",
     "ref": "debian/latest",
     "resolved_ref": "debian/latest",
-    "sha": "f54d42aa5429949d6190ccb4072497a3439a41b6"
+    "sha": "25f6cab6bb60d96890d0a9f38e130c06a397944d"
   }
 }
