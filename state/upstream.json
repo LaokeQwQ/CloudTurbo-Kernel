@@ -4,11 +4,5 @@
     "ref": "auto",
     "resolved_ref": "7.0",
     "sha": "a55d99cb715c4b7d942b4ac2aa7ebcb9f00afaa4"
-  },
-  "debian": {
-    "repo": "https://salsa.debian.org/kernel-team/linux.git",
-    "ref": "debian/latest",
-    "resolved_ref": "debian/latest",
-    "sha": "4faa4b499db78359ba954996328ceef6567653e0"
   }
 }
