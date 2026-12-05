@@ -7,7 +7,12 @@ out/
 *.rpm
 *.tar
 *.tar.gz
+*.tar.bz2
 *.tar.xz
+*.tar.zst
+*.changes
+*.buildinfo
+*.dsc
 *.log
 *.tmp
 
@@ -15,6 +20,7 @@ out/
 *.orig
 *.rej
 .config
+.config.old
 Module.symvers
 modules.order
 

@@ -10,7 +10,6 @@ on:
         default: xanmod
         options:
           - xanmod
-          - debian
       kernel_ref:
         description: Upstream branch/ref, or auto
         required: true
@@ -45,7 +44,7 @@ on:
     - cron: "23 3 * * 1"
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: kernel-build-${{ github.ref }}-${{ inputs.source || 'xanmod' }}-${{ inputs.kernel_ref || 'auto' }}-${{ inputs.arch || 'x86_64' }}
@@ -53,21 +52,115 @@ concurrency:
 
 jobs:
   plan:
-    name: Plan matrix
+    name: Plan matrix and resolve upstream
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     outputs:
-      matrix: ${{ steps.matrix.outputs.matrix }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+      source: ${{ steps.plan.outputs.source }}
+      requested_ref: ${{ steps.plan.outputs.requested_ref }}
+      source_repo: ${{ steps.plan.outputs.source_repo }}
+      resolved_ref: ${{ steps.plan.outputs.resolved_ref }}
+      resolved_sha: ${{ steps.plan.outputs.resolved_sha }}
+      build_version: ${{ steps.plan.outputs.build_version }}
+      tag: ${{ steps.plan.outputs.tag }}
+      mark_latest: ${{ steps.plan.outputs.mark_latest }}
     steps:
-      - id: matrix
+      - name: Checkout CloudTurbo
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Resolve upstream
+        id: upstream
         shell: bash
+        env:
+          SOURCE_INPUT: ${{ inputs.source || 'xanmod' }}
+          KERNEL_REF_INPUT: ${{ inputs.kernel_ref || 'auto' }}
         run: |
-          arch="${{ inputs.arch || 'x86_64' }}"
-          case "$arch" in
-            both) echo 'matrix={"arch":["x86_64","arm64"]}' >> "$GITHUB_OUTPUT" ;;
-            x86_64) echo 'matrix={"arch":["x86_64"]}' >> "$GITHUB_OUTPUT" ;;
-            arm64) echo 'matrix={"arch":["arm64"]}' >> "$GITHUB_OUTPUT" ;;
-            *) echo "unsupported arch: $arch" >&2; exit 2 ;;
+          set -euo pipefail
+          bash scripts/resolve-upstream.sh "$SOURCE_INPUT" "$KERNEL_REF_INPUT"
+
+      - name: Compute matrix and release metadata
+        id: plan
+        shell: bash
+        env:
+          ARCH_INPUT: ${{ inputs.arch || 'x86_64' }}
+          SOURCE_NAME: ${{ steps.upstream.outputs.source_name }}
+          REQUESTED_REF: ${{ steps.upstream.outputs.requested_ref }}
+          SOURCE_REPO: ${{ steps.upstream.outputs.source_repo }}
+          RESOLVED_REF: ${{ steps.upstream.outputs.resolved_ref }}
+          RESOLVED_SHA: ${{ steps.upstream.outputs.resolved_sha }}
+        run: |
+          set -euo pipefail
+          case "$ARCH_INPUT" in
+            both) matrix='{"arch":["x86_64","arm64"]}' ;;
+            x86_64) matrix='{"arch":["x86_64"]}' ;;
+            arm64) matrix='{"arch":["arm64"]}' ;;
+            *)
+              echo "unsupported arch: $ARCH_INPUT" >&2
+              exit 2
+              ;;
           esac
+
+          for val in "$SOURCE_NAME" "$REQUESTED_REF" "$SOURCE_REPO" "$RESOLVED_REF" "$RESOLVED_SHA"; do
+            if [[ -z "$val" || "$val" == *$'\n'* || "$val" == *$'\r'* ]]; then
+              echo "invalid upstream resolution output value" >&2
+              exit 3
+            fi
+          done
+
+          if [[ ! "$SOURCE_NAME" =~ ^[A-Za-z0-9_-]+$ ]]; then
+            echo "invalid source_name: $SOURCE_NAME" >&2
+            exit 3
+          fi
+          if [[ ! "$RESOLVED_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "invalid resolved SHA: $RESOLVED_SHA" >&2
+            exit 3
+          fi
+          if [[ ! "${GITHUB_RUN_NUMBER:-}" =~ ^[0-9]+$ ]]; then
+            echo "invalid GITHUB_RUN_NUMBER: ${GITHUB_RUN_NUMBER:-<empty>}" >&2
+            exit 3
+          fi
+
+          safe_ref="$(printf '%s' "$RESOLVED_REF" | tr '/ :' '---' | tr -cd 'A-Za-z0-9._-')"
+          if [[ -z "$safe_ref" ]]; then
+            echo "unable to derive safe tag segment from ref: $RESOLVED_REF" >&2
+            exit 4
+          fi
+
+          sha7="${RESOLVED_SHA:0:7}"
+          build_version="r${GITHUB_RUN_NUMBER}"
+          tag="cloudturbo-${SOURCE_NAME}-${safe_ref}-${sha7}-${build_version}"
+
+          mark_latest="false"
+          if [[ "$SOURCE_NAME" == "xanmod" ]]; then
+            if [[ "$REQUESTED_REF" == "auto" ]]; then
+              mark_latest="true"
+            else
+              # Allow automated dispatches pinned to the latest XanMod branch tip
+              # (e.g. from track-upstream.yml) to update Latest, while older refs stay --latest=false.
+              auto_out="$(GITHUB_OUTPUT="" bash scripts/resolve-upstream.sh xanmod auto 2>/dev/null || true)"
+              auto_ref="$(awk -F= '$1=="RESOLVED_REF"{sub(/^[^=]*=/,""); print; exit}' <<< "$auto_out")"
+              auto_sha="$(awk -F= '$1=="RESOLVED_SHA"{sub(/^[^=]*=/,""); print; exit}' <<< "$auto_out")"
+              if [[ -n "$auto_ref" && "$RESOLVED_REF" == "$auto_ref" && "$RESOLVED_SHA" == "$auto_sha" ]]; then
+                mark_latest="true"
+              fi
+            fi
+          fi
+
+          {
+            printf 'matrix=%s\n' "$matrix"
+            printf 'source=%s\n' "$SOURCE_NAME"
+            printf 'requested_ref=%s\n' "$REQUESTED_REF"
+            printf 'source_repo=%s\n' "$SOURCE_REPO"
+            printf 'resolved_ref=%s\n' "$RESOLVED_REF"
+            printf 'resolved_sha=%s\n' "$RESOLVED_SHA"
+            printf 'build_version=%s\n' "$build_version"
+            printf 'tag=%s\n' "$tag"
+            printf 'mark_latest=%s\n' "$mark_latest"
+          } >> "$GITHUB_OUTPUT"
 
   build:
     name: Build ${{ matrix.arch }}
@@ -80,29 +173,37 @@ jobs:
     steps:
       - name: Checkout CloudTurbo
         uses: actions/checkout@v4
-
-      - name: Resolve upstream for cache key
-        id: upstream
-        shell: bash
-        run: bash scripts/resolve-upstream.sh "${{ inputs.source || 'xanmod' }}" "${{ inputs.kernel_ref || 'auto' }}"
+        with:
+          fetch-depth: 1
+          persist-credentials: false
 
       - name: Install build dependencies
         shell: bash
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
+          DEBIAN_FRONTEND: noninteractive
         run: |
-          sudo apt-get update
-          sudo apt-get install -y \
+          set -euo pipefail
+          sudo tee /etc/apt/apt.conf.d/80-cloudturbo-retries >/dev/null <<'EOF'
+          Acquire::Retries "5";
+          Acquire::http::Timeout "30";
+          EOF
+          sudo DEBIAN_FRONTEND=noninteractive apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
             bc bison build-essential ca-certificates ccache cpio curl debhelper dwarves fakeroot flex git jq \
             kmod libdw-dev libelf-dev libncurses-dev libssl-dev pahole python3 rsync xz-utils zstd
-          if [[ "${{ matrix.arch }}" == "arm64" ]]; then
+          if [[ "$TARGET_ARCH" == "arm64" ]]; then
             sudo dpkg --add-architecture arm64
             # GitHub's Ubuntu amd64 runner uses security.ubuntu.com for native packages,
             # but Ubuntu arm64 packages live on ports.ubuntu.com. Restrict native sources
             # to amd64 before adding arm64 ports sources to avoid 404s during apt update.
             sudo python3 - <<'PY'
           from pathlib import Path
+          import re
+
           for path in Path('/etc/apt/sources.list.d').glob('*.sources'):
               text = path.read_text()
-              stanzas = [s for s in text.split('\n\n') if s.strip()]
+              stanzas = [s for s in re.split(r'\n\s*\n', text) if s.strip()]
               output = []
               for stanza in stanzas:
                   lines = stanza.splitlines()
@@ -114,24 +215,46 @@ jobs:
                               new_lines.append('Architectures: amd64')
                       lines = new_lines
                   output.append('\n'.join(lines))
-              path.write_text('\n\n'.join(output) + '\n')
+              if output:
+                  path.write_text('\n\n'.join(output) + '\n')
+
+          deb_line_re = re.compile(r'^(\s*deb(?:-src)?\s+)(\[[^\]]*\]\s+)?(\S.*)$')
           for path in [Path('/etc/apt/sources.list'), *Path('/etc/apt/sources.list.d').glob('*.list')]:
-              if path.exists():
-                  text = path.read_text()
-                  text = text.replace('deb http', 'deb [arch=amd64] http')
-                  text = text.replace('deb https', 'deb [arch=amd64] https')
-                  path.write_text(text)
+              if not path.exists():
+                  continue
+              new_lines = []
+              for line in path.read_text().splitlines():
+                  stripped = line.lstrip()
+                  if not stripped or stripped.startswith('#'):
+                      new_lines.append(line)
+                      continue
+                  match = deb_line_re.match(line)
+                  if not match:
+                      new_lines.append(line)
+                      continue
+                  prefix, opts, rest = match.groups()
+                  if opts:
+                      opts_inner = opts.strip()[1:-1].strip()
+                      if re.search(r'(?:^|\s)arch=', opts_inner):
+                          new_lines.append(line)
+                      elif opts_inner:
+                          new_lines.append(f'{prefix}[arch=amd64 {opts_inner}] {rest}')
+                      else:
+                          new_lines.append(f'{prefix}[arch=amd64] {rest}')
+                  else:
+                      new_lines.append(f'{prefix}[arch=amd64] {rest}')
+              path.write_text('\n'.join(new_lines) + ('\n' if new_lines else ''))
           PY
-            . /etc/os-release
-            codename="${VERSION_CODENAME:-noble}"
+            codename="$(awk -F= '/^VERSION_CODENAME=/{gsub(/["\r]/, "", $2); print $2; exit}' /etc/os-release)"
+            codename="${codename:-noble}"
             sudo tee /etc/apt/sources.list.d/ubuntu-arm64-ports.list >/dev/null <<EOF
           deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports ${codename} main restricted universe multiverse
           deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports ${codename}-updates main restricted universe multiverse
           deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports ${codename}-backports main restricted universe multiverse
           deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports ${codename}-security main restricted universe multiverse
           EOF
-            sudo apt-get update
-            sudo apt-get install -y \
+            sudo DEBIAN_FRONTEND=noninteractive apt-get update
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
               gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu libssl-dev:arm64
           fi
 
@@ -140,16 +263,16 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/ccache
-          key: ccache-${{ runner.os }}-${{ matrix.arch }}-${{ inputs.source || 'xanmod' }}-${{ steps.upstream.outputs.resolved_sha }}-${{ hashFiles('config/cloudturbo-vps.config', 'scripts/*.sh') }}
+          key: ccache-${{ runner.os }}-${{ matrix.arch }}-${{ needs.plan.outputs.source }}-${{ needs.plan.outputs.resolved_sha }}-${{ hashFiles('config/cloudturbo-vps.config', 'scripts/*.sh') }}
           restore-keys: |
-            ccache-${{ runner.os }}-${{ matrix.arch }}-${{ inputs.source || 'xanmod' }}-${{ steps.upstream.outputs.resolved_sha }}-
-            ccache-${{ runner.os }}-${{ matrix.arch }}-${{ inputs.source || 'xanmod' }}-
-            ccache-${{ runner.os }}-${{ matrix.arch }}-
+            ccache-${{ runner.os }}-${{ matrix.arch }}-${{ needs.plan.outputs.source }}-${{ needs.plan.outputs.resolved_sha }}-
+            ccache-${{ runner.os }}-${{ matrix.arch }}-${{ needs.plan.outputs.source }}-
 
       - name: Configure arm64 ccache
         if: ${{ matrix.arch == 'arm64' }}
         shell: bash
         run: |
+          set -euo pipefail
           ccache --set-config=max_size=5G
           ccache --set-config=compression=true
           ccache --set-config=compiler_check=content
@@ -159,8 +282,11 @@ jobs:
       - name: Build kernel
         shell: bash
         env:
-          SOURCE: ${{ inputs.source || 'xanmod' }}
-          KERNEL_REF: ${{ inputs.kernel_ref || 'auto' }}
+          SOURCE: ${{ needs.plan.outputs.source }}
+          KERNEL_REF: ${{ needs.plan.outputs.requested_ref }}
+          SOURCE_REPO: ${{ needs.plan.outputs.source_repo }}
+          RESOLVED_REF: ${{ needs.plan.outputs.resolved_ref }}
+          RESOLVED_SHA: ${{ needs.plan.outputs.resolved_sha }}
           TARGET_ARCH: ${{ matrix.arch }}
           BUILD_DEBS: ${{ inputs.build_debs || 'true' }}
           LOCALVERSION: -cloudturbo
@@ -170,13 +296,29 @@ jobs:
           KBUILD_BUILD_HOST: github-actions
         run: bash scripts/build-kernel.sh
 
-      - name: Generate package checksums
-        if: ${{ inputs.build_debs == 'true' }}
+      - name: Stage arch-scoped metadata
         shell: bash
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
-          source "out/${{ matrix.arch }}/metadata.env"
-          cd "out/${{ matrix.arch }}"
+          cp "out/${TARGET_ARCH}/metadata.env" "out/${TARGET_ARCH}/metadata-${TARGET_ARCH}.env"
+
+      - name: Generate package checksums
+        if: ${{ (inputs.build_debs || 'true') == 'true' }}
+        shell: bash
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          deb_arch=""
+          # shellcheck disable=SC1090
+          source "out/${TARGET_ARCH}/metadata.env"
+          if [[ -z "$deb_arch" ]]; then
+            echo "deb_arch missing from out/${TARGET_ARCH}/metadata.env" >&2
+            exit 1
+          fi
+          cd "out/${TARGET_ARCH}"
           shopt -s nullglob
           debs=( *.deb )
           if [[ ${#debs[@]} -eq 0 ]]; then
@@ -196,100 +338,245 @@ jobs:
           path: out/${{ matrix.arch }}/
           if-no-files-found: error
           retention-days: 14
+          overwrite: true
 
-      - name: Prepare release metadata
-        id: release
-        if: ${{ inputs.publish_release == 'true' && inputs.build_debs == 'true' }}
+  publish:
+    name: Publish GitHub Release
+    needs: [plan, build]
+    if: ${{ (inputs.publish_release || 'false') == 'true' && (inputs.build_debs || 'true') == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          pattern: cloudturbo-*-${{ github.run_id }}
+
+      - name: Publish and verify GitHub Release
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          MATRIX_JSON: ${{ needs.plan.outputs.matrix }}
+          SOURCE_NAME: ${{ needs.plan.outputs.source }}
+          REQUESTED_REF: ${{ needs.plan.outputs.requested_ref }}
+          SOURCE_REPO: ${{ needs.plan.outputs.source_repo }}
+          RESOLVED_REF: ${{ needs.plan.outputs.resolved_ref }}
+          RESOLVED_SHA: ${{ needs.plan.outputs.resolved_sha }}
+          BUILD_VERSION: ${{ needs.plan.outputs.build_version }}
+          RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+          MARK_LATEST: ${{ needs.plan.outputs.mark_latest }}
         run: |
           set -euo pipefail
-          set -a
-          # shellcheck disable=SC1090
-          source "out/${{ matrix.arch }}/metadata.env"
-          set +a
-          safe_ref="$(printf '%s' "$resolved_ref" | tr '/ :' '---' | tr -cd 'A-Za-z0-9._-')"
-          sha7="${resolved_sha:0:7}"
-          build_version="r${GITHUB_RUN_NUMBER}a${GITHUB_RUN_ATTEMPT}"
-          tag="cloudturbo-${source}-${safe_ref}-${sha7}-${build_version}"
-          title="CloudTurbo Kernel ${source} ${resolved_ref} (${sha7}) ${build_version}"
-          notes="out/${{ matrix.arch }}/release-notes.md"
-          cat > "$notes" <<EOF
+          stage_dir=""
+          verify_dir=""
+          notes_file=""
+          trap 'rm -rf "${stage_dir:-}" "${verify_dir:-}" "${notes_file:-}"' EXIT
+
+          arches_raw="$(jq -r '.arch[]' <<< "$MATRIX_JSON")"
+          arches=()
+          while IFS= read -r a; do
+            [[ -n "$a" ]] && arches+=( "$a" )
+          done <<< "$arches_raw"
+          if [[ ${#arches[@]} -eq 0 ]]; then
+            echo "No target architectures found in matrix" >&2
+            exit 1
+          fi
+
+          stage_dir="$(mktemp -d)"
+          deb_arches=()
+          arch_labels=()
+          summary_kernel_version=""
+          summary_localversion=""
+          has_all_deb="false"
+
+          shopt -s nullglob
+          for arch in "${arches[@]}"; do
+            art_dir="artifacts/cloudturbo-${arch}-${GITHUB_RUN_ID}"
+            meta_file="${art_dir}/metadata-${arch}.env"
+            if [[ ! -f "$meta_file" ]]; then
+              echo "Missing artifact metadata file: $meta_file" >&2
+              exit 1
+            fi
+            deb_arch=""
+            kernel_version=""
+            localversion=""
+            # shellcheck disable=SC1090
+            source "$meta_file"
+            if [[ ! "$deb_arch" =~ ^[a-z0-9]+$ ]]; then
+              echo "Invalid deb_arch in ${meta_file}: ${deb_arch}" >&2
+              exit 1
+            fi
+            deb_arches+=( "$deb_arch" )
+            arch_labels+=( "${arch} (${deb_arch})" )
+            if [[ -z "$summary_kernel_version" ]]; then
+              summary_kernel_version="$kernel_version"
+            fi
+            if [[ -z "$summary_localversion" ]]; then
+              summary_localversion="$localversion"
+            fi
+
+            arch_debs=( "${art_dir}"/*.deb )
+            if [[ ${#arch_debs[@]} -eq 0 ]]; then
+              echo "No .deb artifacts found in ${art_dir}" >&2
+              exit 1
+            fi
+            required_files=(
+              "${meta_file}"
+              "${art_dir}/config-${arch}"
+              "${art_dir}/MD5SUMS-${deb_arch}.txt"
+              "${art_dir}/SHA1SUMS-${deb_arch}.txt"
+              "${art_dir}/SHA256SUMS-${deb_arch}.txt"
+              "${art_dir}/SHA512SUMS-${deb_arch}.txt"
+            )
+            for req in "${required_files[@]}"; do
+              if [[ ! -f "$req" ]]; then
+                echo "Missing required release file: $req" >&2
+                exit 1
+              fi
+            done
+
+            for src_file in "${arch_debs[@]}" "${required_files[@]}"; do
+              base="$(basename "$src_file")"
+              if [[ "$base" == *_all.deb ]]; then
+                has_all_deb="true"
+              fi
+              dest="${stage_dir}/${base}"
+              if [[ -e "$dest" ]]; then
+                if ! cmp -s "$src_file" "$dest"; then
+                  echo "Conflicting duplicate release asset across architectures: $base" >&2
+                  exit 1
+                fi
+              else
+                cp -- "$src_file" "$dest"
+              fi
+            done
+          done
+
+          sha7="${RESOLVED_SHA:0:7}"
+          title="CloudTurbo Kernel ${SOURCE_NAME} ${RESOLVED_REF} (${sha7}) ${BUILD_VERSION}"
+          arch_summary="$(IFS=', '; printf '%s' "${arch_labels[*]}")"
+          notes_file="$(mktemp)"
+          cat > "$notes_file" <<EOF
           # ${title}
 
-          - Build version: ${build_version}
-          - Build run: https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
-          - Source: ${source_repo}
-          - Ref: ${resolved_ref}
-          - SHA: ${resolved_sha}
-          - Kernel version: ${kernel_version}
-          - Uploaded by this job: ${{ matrix.arch }} (${deb_arch})
-          - Published architectures: x86_64/amd64 and arm64 when both matrix jobs complete
-          - Local version: ${localversion}
-          - Includes BBRPlus, BBRv3 as \`bbr\`, Docker-ready nftables NAT, bridge netfilter, veth, and overlayfs support.
+          - Build version: ${BUILD_VERSION}
+          - Build run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
+          - Source: ${SOURCE_REPO}
+          - Ref: ${RESOLVED_REF}
+          - SHA: ${RESOLVED_SHA}
+          - Kernel version: ${summary_kernel_version}
+          - Published architectures: ${arch_summary}
+          - Local version: ${summary_localversion}
+          - Includes BBRPlus, BBRv3 as \`bbr\`, Docker-ready nftables NAT, bridge netfilter, veth, overlayfs, and UFW/iptables compatibility modules.
 
           Install with:
 
           \`\`\`bash
-          bash <(curl -fsSL https://raw.githubusercontent.com/LaokeQwQ/CloudTurbo-Kernel/main/install.sh)
+          bash <(curl -fsSL ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/raw/main/install.sh)
           \`\`\`
           EOF
-          {
-            echo "tag=$tag"
-            echo "title=$title"
-            echo "notes=$notes"
-          } >> "$GITHUB_OUTPUT"
 
-      - name: Publish GitHub Release
-        if: ${{ inputs.publish_release == 'true' && inputs.build_debs == 'true' }}
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          set -a
-          # shellcheck disable=SC1090
-          source "out/${{ matrix.arch }}/metadata.env"
-          set +a
-          tag="${{ steps.release.outputs.tag }}"
-          title="${{ steps.release.outputs.title }}"
-          notes="${{ steps.release.outputs.notes }}"
-          if ! gh release view "$tag" >/dev/null 2>&1; then
-            gh release create "$tag" --target "$GITHUB_SHA" --title "$title" --notes-file "$notes" --latest || true
+          # Create or update release strictly as a DRAFT until all uploads and checksum verifications pass.
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release edit "$RELEASE_TAG" \
+              --target "$GITHUB_SHA" \
+              --title "$title" \
+              --notes-file "$notes_file" \
+              --draft
+          else
+            gh release create "$RELEASE_TAG" \
+              --target "$GITHUB_SHA" \
+              --title "$title" \
+              --notes-file "$notes_file" \
+              --draft
           fi
-          for i in {1..12}; do
-            gh release view "$tag" >/dev/null 2>&1 && break
-            sleep 5
-          done
-          gh release edit "$tag" --target "$GITHUB_SHA" --title "$title" --notes-file "$notes" --latest
-          while IFS= read -r asset; do
-            case "$asset" in
-              *_${deb_arch}.deb|MD5SUMS-${deb_arch}.txt|SHA1SUMS-${deb_arch}.txt|SHA256SUMS-${deb_arch}.txt|SHA512SUMS-${deb_arch}.txt|config-${{ matrix.arch }})
-                gh release delete-asset "$tag" "$asset" -y || true
-                ;;
-            esac
-          done < <(gh release view "$tag" --json assets --jq '.assets[].name')
-          gh release upload "$tag" \
-            out/${{ matrix.arch }}/*.deb \
-            out/${{ matrix.arch }}/metadata.env \
-            out/${{ matrix.arch }}/config-${{ matrix.arch }} \
-            out/${{ matrix.arch }}/MD5SUMS-*.txt \
-            out/${{ matrix.arch }}/SHA1SUMS-*.txt \
-            out/${{ matrix.arch }}/SHA256SUMS-*.txt \
-            out/${{ matrix.arch }}/SHA512SUMS-*.txt \
-            --clobber
+
+          existing_assets="$(gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name')"
+          if [[ -n "$existing_assets" ]]; then
+            while IFS= read -r asset; do
+              [[ -z "$asset" ]] && continue
+              should_delete="false"
+              for idx in "${!arches[@]}"; do
+                a="${arches[$idx]}"
+                da="${deb_arches[$idx]}"
+                case "$asset" in
+                  *_"${da}".deb|"MD5SUMS-${da}.txt"|"SHA1SUMS-${da}.txt"|"SHA256SUMS-${da}.txt"|"SHA512SUMS-${da}.txt"|"config-${a}"|"metadata-${a}.env"|"metadata.env")
+                    should_delete="true"
+                    break
+                    ;;
+                esac
+              done
+              if [[ "$should_delete" == "false" && "$has_all_deb" == "true" ]]; then
+                case "$asset" in
+                  *_all.deb) should_delete="true" ;;
+                esac
+              fi
+              if [[ "$should_delete" == "true" ]]; then
+                gh release delete-asset "$RELEASE_TAG" "$asset" -y
+              fi
+            done <<< "$existing_assets"
+          fi
+
+          upload_files=( "${stage_dir}"/* )
+          if [[ ${#upload_files[@]} -eq 0 ]]; then
+            echo "No release assets staged for upload" >&2
+            exit 1
+          fi
+          gh release upload "$RELEASE_TAG" "${upload_files[@]}" --clobber
+
           verify_dir="$(mktemp -d)"
-          gh release download "$tag" \
-            --pattern "*_${deb_arch}.deb" \
-            --pattern "MD5SUMS-${deb_arch}.txt" \
-            --pattern "SHA1SUMS-${deb_arch}.txt" \
-            --pattern "SHA256SUMS-${deb_arch}.txt" \
-            --pattern "SHA512SUMS-${deb_arch}.txt" \
-            --dir "$verify_dir" \
-            --clobber
-          (
-            cd "$verify_dir"
-            md5sum -c "MD5SUMS-${deb_arch}.txt"
-            sha1sum -c "SHA1SUMS-${deb_arch}.txt"
-            sha256sum -c "SHA256SUMS-${deb_arch}.txt"
-            sha512sum -c "SHA512SUMS-${deb_arch}.txt"
-          )
+          for da in "${deb_arches[@]}"; do
+            arch_verify_dir="${verify_dir}/${da}"
+            mkdir -p "$arch_verify_dir"
+            gh release download "$RELEASE_TAG" \
+              --pattern "MD5SUMS-${da}.txt" \
+              --pattern "SHA1SUMS-${da}.txt" \
+              --pattern "SHA256SUMS-${da}.txt" \
+              --pattern "SHA512SUMS-${da}.txt" \
+              --dir "$arch_verify_dir" \
+              --clobber
+            manifest_files="$(sed -E 's/^[0-9a-fA-F]+[[:space:]]+\*?//' "${arch_verify_dir}/SHA256SUMS-${da}.txt")"
+            if [[ -z "$manifest_files" ]]; then
+              echo "Empty SHA256SUMS-${da}.txt manifest" >&2
+              exit 1
+            fi
+            download_patterns=()
+            while IFS= read -r deb_name; do
+              [[ -z "$deb_name" ]] && continue
+              if [[ ! "$deb_name" =~ ^[A-Za-z0-9._+~-]+$ || "$deb_name" == *".."* || "$deb_name" == .* || "$deb_name" == -* ]]; then
+                echo "Unsafe filename in SHA256SUMS-${da}.txt: ${deb_name}" >&2
+                exit 1
+              fi
+              download_patterns+=( --pattern "$deb_name" )
+            done <<< "$manifest_files"
+            if [[ ${#download_patterns[@]} -eq 0 ]]; then
+              echo "No package entries found in SHA256SUMS-${da}.txt" >&2
+              exit 1
+            fi
+            gh release download "$RELEASE_TAG" \
+              "${download_patterns[@]}" \
+              --dir "$arch_verify_dir" \
+              --clobber
+            (
+              cd "$arch_verify_dir"
+              md5sum -c --strict "MD5SUMS-${da}.txt"
+              sha1sum -c --strict "SHA1SUMS-${da}.txt"
+              sha256sum -c --strict "SHA256SUMS-${da}.txt"
+              sha512sum -c --strict "SHA512SUMS-${da}.txt"
+            )
+          done
+
+          latest_flag="--latest=false"
+          if [[ "$MARK_LATEST" == "true" ]]; then
+            latest_flag="--latest"
+          fi
+          gh release edit "$RELEASE_TAG" \
+            --target "$GITHUB_SHA" \
+            --title "$title" \
+            --notes-file "$notes_file" \
+            --draft=false \
+            "$latest_flag"

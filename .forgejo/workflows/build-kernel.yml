@@ -6,7 +6,7 @@ on:
       - main
     paths:
       - ".forgejo/workflows/build-kernel.yml"
-      - "config/**"
+      - "config/cloudturbo-vps.config"
       - "scripts/**"
   workflow_dispatch:
     inputs:
@@ -17,7 +17,6 @@ on:
         default: xanmod
         options:
           - xanmod
-          - debian
       kernel_ref:
         description: Upstream branch/ref, or auto
         required: true
@@ -52,17 +51,171 @@ on:
     - cron: "23 3 * * 1"
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: kernel-build-${{ github.ref }}-${{ inputs.source || 'xanmod' }}-${{ inputs.kernel_ref || 'auto' }}-${{ inputs.arch || 'both' }}
   cancel-in-progress: false
 
 jobs:
+  resolve:
+    name: Resolve upstream
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      source: ${{ steps.meta.outputs.source }}
+      requested_ref: ${{ steps.meta.outputs.requested_ref }}
+      source_repo: ${{ steps.meta.outputs.source_repo }}
+      resolved_ref: ${{ steps.meta.outputs.resolved_ref }}
+      resolved_sha: ${{ steps.meta.outputs.resolved_sha }}
+      build_version: ${{ steps.meta.outputs.build_version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      skip_build: ${{ steps.meta.outputs.skip_build }}
+    steps:
+      - name: Checkout CloudTurbo
+        uses: https://data.forgejo.org/actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Resolve upstream
+        id: upstream
+        shell: bash
+        env:
+          SOURCE_INPUT: ${{ inputs.source || 'xanmod' }}
+          KERNEL_REF_INPUT: ${{ inputs.kernel_ref || 'auto' }}
+        run: |
+          set -euo pipefail
+          bash scripts/resolve-upstream.sh "$SOURCE_INPUT" "$KERNEL_REF_INPUT"
+
+      - name: Compute release metadata and schedule dedup
+        id: meta
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_TOKEN: ${{ forgejo.token }}
+          SOURCE_NAME: ${{ steps.upstream.outputs.source_name }}
+          REQUESTED_REF: ${{ steps.upstream.outputs.requested_ref }}
+          SOURCE_REPO: ${{ steps.upstream.outputs.source_repo }}
+          RESOLVED_REF: ${{ steps.upstream.outputs.resolved_ref }}
+          RESOLVED_SHA: ${{ steps.upstream.outputs.resolved_sha }}
+        run: |
+          set -euo pipefail
+          releases_json=""
+          trap 'rm -f "${releases_json:-}"' EXIT
+
+          for val in "$SOURCE_NAME" "$REQUESTED_REF" "$SOURCE_REPO" "$RESOLVED_REF" "$RESOLVED_SHA"; do
+            if [[ -z "$val" || "$val" == *$'\n'* || "$val" == *$'\r'* ]]; then
+              echo "invalid upstream resolution output value" >&2
+              exit 3
+            fi
+          done
+
+          if [[ ! "$SOURCE_NAME" =~ ^[A-Za-z0-9_-]+$ ]]; then
+            echo "invalid source_name: $SOURCE_NAME" >&2
+            exit 3
+          fi
+          if [[ ! "$RESOLVED_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "invalid resolved SHA: $RESOLVED_SHA" >&2
+            exit 3
+          fi
+          if [[ ! "${GITHUB_RUN_NUMBER:-}" =~ ^[0-9]+$ ]]; then
+            echo "invalid GITHUB_RUN_NUMBER: ${GITHUB_RUN_NUMBER:-<empty>}" >&2
+            exit 3
+          fi
+
+          safe_ref="$(printf '%s' "$RESOLVED_REF" | tr '/ :' '---' | tr -cd 'A-Za-z0-9._-')"
+          if [[ -z "$safe_ref" ]]; then
+            echo "unable to derive safe tag segment from ref: $RESOLVED_REF" >&2
+            exit 4
+          fi
+
+          sha7="${RESOLVED_SHA:0:7}"
+          build_version="r${GITHUB_RUN_NUMBER}"
+          tag_prefix="cloudturbo-${SOURCE_NAME}-${safe_ref}-${sha7}-"
+          tag="${tag_prefix}${build_version}"
+
+          skip_build="false"
+          if [[ "$EVENT_NAME" == "schedule" ]] && command -v curl >/dev/null 2>&1; then
+            api_url="${FORGEJO_API_URL:-${GITHUB_API_URL:-${GITHUB_SERVER_URL%/}/api/v1}}"
+            repo="${FORGEJO_REPOSITORY:-$GITHUB_REPOSITORY}"
+            releases_json="$(mktemp)"
+            curl_args=(
+              -fsSL
+              --retry 3
+              --retry-delay 2
+              --connect-timeout 15
+              --max-time 30
+            )
+            if [[ -n "${RELEASE_TOKEN:-}" ]]; then
+              curl_args+=( -H "Authorization: token ${RELEASE_TOKEN}" )
+            fi
+            if curl "${curl_args[@]}" "$api_url/repos/$repo/releases?limit=50" > "$releases_json" 2>/dev/null; then
+              if command -v jq >/dev/null 2>&1; then
+                if jq -e --arg prefix "$tag_prefix" '
+                  (. // [])
+                  | any(
+                      (.draft == false)
+                      and ((.tag_name // "") | startswith($prefix))
+                      and (((.assets // []) | map(.name) | any(. == "SHA256SUMS-amd64.txt")))
+                      and (((.assets // []) | map(.name) | any(. == "SHA256SUMS-arm64.txt")))
+                    )
+                ' "$releases_json" >/dev/null 2>&1; then
+                  skip_build="true"
+                  echo "Published Forgejo release already exists for ${tag_prefix}*; skipping scheduled rebuild."
+                fi
+              elif command -v python3 >/dev/null 2>&1; then
+                if python3 - "$releases_json" "$tag_prefix" <<'PY'
+          import json
+          import sys
+
+          with open(sys.argv[1], 'r', encoding='utf-8') as fh:
+              releases = json.load(fh)
+          prefix = sys.argv[2]
+          if isinstance(releases, list):
+              for rel in releases:
+                  if not isinstance(rel, dict) or rel.get('draft'):
+                      continue
+                  if not (rel.get('tag_name') or '').startswith(prefix):
+                      continue
+                  names = {
+                      (a.get('name') or '')
+                      for a in (rel.get('assets') or [])
+                      if isinstance(a, dict)
+                  }
+                  if 'SHA256SUMS-amd64.txt' in names and 'SHA256SUMS-arm64.txt' in names:
+                      sys.exit(0)
+          sys.exit(1)
+          PY
+                then
+                  skip_build="true"
+                  echo "Published Forgejo release already exists for ${tag_prefix}*; skipping scheduled rebuild."
+                fi
+              fi
+            fi
+          fi
+
+          {
+            printf 'source=%s\n' "$SOURCE_NAME"
+            printf 'requested_ref=%s\n' "$REQUESTED_REF"
+            printf 'source_repo=%s\n' "$SOURCE_REPO"
+            printf 'resolved_ref=%s\n' "$RESOLVED_REF"
+            printf 'resolved_sha=%s\n' "$RESOLVED_SHA"
+            printf 'build_version=%s\n' "$build_version"
+            printf 'tag=%s\n' "$tag"
+            printf 'skip_build=%s\n' "$skip_build"
+          } >> "$GITHUB_OUTPUT"
+
   build:
     name: Build ${{ matrix.arch }}
+    needs: resolve
+    if: ${{ needs.resolve.outputs.skip_build != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 480
+    permissions:
+      contents: write
     strategy:
       fail-fast: false
       matrix:
@@ -73,9 +226,19 @@ jobs:
       - name: Select architecture
         id: arch_filter
         shell: bash
+        env:
+          ARCH_INPUT: ${{ inputs.arch || 'both' }}
+          MATRIX_ARCH: ${{ matrix.arch }}
         run: |
-          requested="${{ inputs.arch || 'both' }}"
-          case "$requested:${{ matrix.arch }}" in
+          set -euo pipefail
+          case "$ARCH_INPUT" in
+            both|x86_64|arm64) ;;
+            *)
+              echo "unsupported arch: $ARCH_INPUT" >&2
+              exit 2
+              ;;
+          esac
+          case "${ARCH_INPUT}:${MATRIX_ARCH}" in
             both:*|x86_64:x86_64|arm64:arm64)
               echo "enabled=true" >> "$GITHUB_OUTPUT"
               ;;
@@ -87,46 +250,113 @@ jobs:
       - name: Checkout CloudTurbo
         if: ${{ steps.arch_filter.outputs.enabled == 'true' }}
         uses: https://data.forgejo.org/actions/checkout@v4
-
-      - name: Resolve upstream for cache key
-        if: ${{ steps.arch_filter.outputs.enabled == 'true' }}
-        id: upstream
-        shell: bash
-        run: bash scripts/resolve-upstream.sh "${{ inputs.source || 'xanmod' }}" "${{ inputs.kernel_ref || 'auto' }}"
+        with:
+          fetch-depth: 1
+          persist-credentials: false
 
       - name: Install build dependencies
         if: ${{ steps.arch_filter.outputs.enabled == 'true' }}
         shell: bash
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
+          DEBIAN_FRONTEND: noninteractive
         run: |
           set -euo pipefail
           SUDO=()
           if [[ "$(id -u)" -ne 0 ]]; then
             SUDO=(sudo)
           fi
-          debian_mirror="${DEBIAN_MIRROR:-http://mirrors.ustc.edu.cn/debian}"
-          security_mirror="${DEBIAN_SECURITY_MIRROR:-http://mirrors.ustc.edu.cn/debian-security}"
           "${SUDO[@]}" sh -c "printf '%s\n' 'Acquire::Retries \"5\";' 'Acquire::http::Timeout \"30\";' > /etc/apt/apt.conf.d/80-cloudturbo-retries"
-          if [[ -d /etc/apt/sources.list.d ]]; then
-            "${SUDO[@]}" find /etc/apt/sources.list.d -type f \( -name '*.sources' -o -name '*.list' \) -exec sed -i \
-              -e "s#https\?://deb.debian.org/debian#${debian_mirror}#g" \
-              -e "s#https\?://security.debian.org/debian-security#${security_mirror}#g" \
-              -e "s#https\?://deb.debian.org/debian-security#${security_mirror}#g" {} +
+
+          os_id="$(awk -F= '/^ID=/{gsub(/["\r]/, "", $2); print tolower($2); exit}' /etc/os-release)"
+          codename="$(awk -F= '/^VERSION_CODENAME=/{gsub(/["\r]/, "", $2); print $2; exit}' /etc/os-release)"
+
+          if [[ "$os_id" == "debian" ]]; then
+            debian_mirror="${DEBIAN_MIRROR:-http://mirrors.ustc.edu.cn/debian}"
+            security_mirror="${DEBIAN_SECURITY_MIRROR:-http://mirrors.ustc.edu.cn/debian-security}"
+            debian_mirror="${debian_mirror%/}"
+            security_mirror="${security_mirror%/}"
+            if [[ -d /etc/apt/sources.list.d ]]; then
+              "${SUDO[@]}" find /etc/apt/sources.list.d -type f \( -name '*.sources' -o -name '*.list' \) -exec sed -i \
+                -e "s#https\?://deb\.debian\.org/debian-security\(/\|[[:space:]]\|$\)#${security_mirror}\1#g" \
+                -e "s#https\?://security\.debian\.org/debian-security\(/\|[[:space:]]\|$\)#${security_mirror}\1#g" \
+                -e "s#https\?://deb\.debian\.org/debian\(/\|[[:space:]]\|$\)#${debian_mirror}\1#g" {} +
+            fi
+            if [[ -f /etc/apt/sources.list ]]; then
+              "${SUDO[@]}" sed -i \
+                -e "s#https\?://deb\.debian\.org/debian-security\(/\|[[:space:]]\|$\)#${security_mirror}\1#g" \
+                -e "s#https\?://security\.debian\.org/debian-security\(/\|[[:space:]]\|$\)#${security_mirror}\1#g" \
+                -e "s#https\?://deb\.debian\.org/debian\(/\|[[:space:]]\|$\)#${debian_mirror}\1#g" \
+                /etc/apt/sources.list
+            fi
           fi
-          if [[ -f /etc/apt/sources.list ]]; then
-            "${SUDO[@]}" sed -i \
-              -e "s#https\?://deb.debian.org/debian#${debian_mirror}#g" \
-              -e "s#https\?://security.debian.org/debian-security#${security_mirror}#g" \
-              -e "s#https\?://deb.debian.org/debian-security#${security_mirror}#g" \
-              /etc/apt/sources.list
-          fi
-          "${SUDO[@]}" apt-get update
-          "${SUDO[@]}" apt-get install -y \
+
+          "${SUDO[@]}" env DEBIAN_FRONTEND=noninteractive apt-get update
+          "${SUDO[@]}" env DEBIAN_FRONTEND=noninteractive apt-get install -y \
             bc bison build-essential ca-certificates ccache cpio curl debhelper dwarves fakeroot flex git jq \
             kmod libdw-dev libelf-dev libncurses-dev libssl-dev pahole python3 rsync xz-utils zstd
-          if [[ "${{ matrix.arch }}" == "arm64" ]]; then
+
+          if [[ "$TARGET_ARCH" == "arm64" ]]; then
             "${SUDO[@]}" dpkg --add-architecture arm64
-            "${SUDO[@]}" apt-get update
-            "${SUDO[@]}" apt-get install -y \
+            if [[ "$os_id" == "ubuntu" ]]; then
+              "${SUDO[@]}" python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          for path in Path('/etc/apt/sources.list.d').glob('*.sources'):
+              text = path.read_text()
+              stanzas = [s for s in re.split(r'\n\s*\n', text) if s.strip()]
+              output = []
+              for stanza in stanzas:
+                  lines = stanza.splitlines()
+                  if any(line.startswith('Types:') for line in lines) and not any(line.startswith('Architectures:') for line in lines):
+                      new_lines = []
+                      for line in lines:
+                          new_lines.append(line)
+                          if line.startswith('Types:'):
+                              new_lines.append('Architectures: amd64')
+                      lines = new_lines
+                  output.append('\n'.join(lines))
+              if output:
+                  path.write_text('\n\n'.join(output) + '\n')
+
+          deb_line_re = re.compile(r'^(\s*deb(?:-src)?\s+)(\[[^\]]*\]\s+)?(\S.*)$')
+          for path in [Path('/etc/apt/sources.list'), *Path('/etc/apt/sources.list.d').glob('*.list')]:
+              if not path.exists():
+                  continue
+              new_lines = []
+              for line in path.read_text().splitlines():
+                  stripped = line.lstrip()
+                  if not stripped or stripped.startswith('#'):
+                      new_lines.append(line)
+                      continue
+                  match = deb_line_re.match(line)
+                  if not match:
+                      new_lines.append(line)
+                      continue
+                  prefix, opts, rest = match.groups()
+                  if opts:
+                      opts_inner = opts.strip()[1:-1].strip()
+                      if re.search(r'(?:^|\s)arch=', opts_inner):
+                          new_lines.append(line)
+                      elif opts_inner:
+                          new_lines.append(f'{prefix}[arch=amd64 {opts_inner}] {rest}')
+                      else:
+                          new_lines.append(f'{prefix}[arch=amd64] {rest}')
+                  else:
+                      new_lines.append(f'{prefix}[arch=amd64] {rest}')
+              path.write_text('\n'.join(new_lines) + ('\n' if new_lines else ''))
+          PY
+              codename="${codename:-noble}"
+              "${SUDO[@]}" tee /etc/apt/sources.list.d/ubuntu-arm64-ports.list >/dev/null <<EOF
+          deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports ${codename} main restricted universe multiverse
+          deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports ${codename}-updates main restricted universe multiverse
+          deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports ${codename}-backports main restricted universe multiverse
+          deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports ${codename}-security main restricted universe multiverse
+          EOF
+            fi
+            "${SUDO[@]}" env DEBIAN_FRONTEND=noninteractive apt-get update
+            "${SUDO[@]}" env DEBIAN_FRONTEND=noninteractive apt-get install -y \
               gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu libssl-dev:arm64
           fi
 
@@ -135,16 +365,16 @@ jobs:
         uses: https://data.forgejo.org/actions/cache@v4
         with:
           path: ~/.cache/ccache
-          key: ccache-${{ runner.os }}-${{ matrix.arch }}-${{ inputs.source || 'xanmod' }}-${{ steps.upstream.outputs.resolved_sha }}-${{ hashFiles('config/cloudturbo-vps.config', 'scripts/*.sh') }}
+          key: ccache-${{ runner.os }}-${{ matrix.arch }}-${{ needs.resolve.outputs.source }}-${{ needs.resolve.outputs.resolved_sha }}-${{ hashFiles('config/cloudturbo-vps.config', 'scripts/*.sh') }}
           restore-keys: |
-            ccache-${{ runner.os }}-${{ matrix.arch }}-${{ inputs.source || 'xanmod' }}-${{ steps.upstream.outputs.resolved_sha }}-
-            ccache-${{ runner.os }}-${{ matrix.arch }}-${{ inputs.source || 'xanmod' }}-
-            ccache-${{ runner.os }}-${{ matrix.arch }}-
+            ccache-${{ runner.os }}-${{ matrix.arch }}-${{ needs.resolve.outputs.source }}-${{ needs.resolve.outputs.resolved_sha }}-
+            ccache-${{ runner.os }}-${{ matrix.arch }}-${{ needs.resolve.outputs.source }}-
 
       - name: Configure arm64 ccache
         if: ${{ steps.arch_filter.outputs.enabled == 'true' && matrix.arch == 'arm64' }}
         shell: bash
         run: |
+          set -euo pipefail
           ccache --set-config=max_size=5G
           ccache --set-config=compression=true
           ccache --set-config=compiler_check=content
@@ -155,8 +385,11 @@ jobs:
         if: ${{ steps.arch_filter.outputs.enabled == 'true' }}
         shell: bash
         env:
-          SOURCE: ${{ inputs.source || 'xanmod' }}
-          KERNEL_REF: ${{ inputs.kernel_ref || 'auto' }}
+          SOURCE: ${{ needs.resolve.outputs.source }}
+          KERNEL_REF: ${{ needs.resolve.outputs.requested_ref }}
+          SOURCE_REPO: ${{ needs.resolve.outputs.source_repo }}
+          RESOLVED_REF: ${{ needs.resolve.outputs.resolved_ref }}
+          RESOLVED_SHA: ${{ needs.resolve.outputs.resolved_sha }}
           TARGET_ARCH: ${{ matrix.arch }}
           BUILD_DEBS: ${{ inputs.build_debs || 'true' }}
           LOCALVERSION: -cloudturbo
@@ -169,10 +402,18 @@ jobs:
       - name: Generate package checksums
         if: ${{ steps.arch_filter.outputs.enabled == 'true' && (inputs.build_debs || 'true') == 'true' }}
         shell: bash
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
-          source "out/${{ matrix.arch }}/metadata.env"
-          cd "out/${{ matrix.arch }}"
+          deb_arch=""
+          # shellcheck disable=SC1090
+          source "out/${TARGET_ARCH}/metadata.env"
+          if [[ -z "$deb_arch" ]]; then
+            echo "deb_arch missing from out/${TARGET_ARCH}/metadata.env" >&2
+            exit 1
+          fi
+          cd "out/${TARGET_ARCH}"
           shopt -s nullglob
           debs=( *.deb )
           if [[ ${#debs[@]} -eq 0 ]]; then
@@ -189,28 +430,36 @@ jobs:
         id: release
         if: ${{ steps.arch_filter.outputs.enabled == 'true' && (inputs.publish_release || 'true') == 'true' && (inputs.build_debs || 'true') == 'true' }}
         shell: bash
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
+          SOURCE_NAME: ${{ needs.resolve.outputs.source }}
+          SOURCE_REPO: ${{ needs.resolve.outputs.source_repo }}
+          RESOLVED_REF: ${{ needs.resolve.outputs.resolved_ref }}
+          RESOLVED_SHA: ${{ needs.resolve.outputs.resolved_sha }}
+          BUILD_VERSION: ${{ needs.resolve.outputs.build_version }}
+          RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
         run: |
           set -euo pipefail
-          set -a
+          deb_arch=""
+          kernel_version=""
+          localversion=""
           # shellcheck disable=SC1090
-          source "out/${{ matrix.arch }}/metadata.env"
-          set +a
-          safe_ref="$(printf '%s' "$resolved_ref" | tr '/ :' '---' | tr -cd 'A-Za-z0-9._-')"
-          sha7="${resolved_sha:0:7}"
-          build_version="r${GITHUB_RUN_NUMBER}a${GITHUB_RUN_ATTEMPT}"
-          tag="cloudturbo-${source}-${safe_ref}-${sha7}-${build_version}"
-          title="CloudTurbo Kernel ${source} ${resolved_ref} (${sha7}) ${build_version}"
-          notes="out/${{ matrix.arch }}/release-notes.md"
+          source "out/${TARGET_ARCH}/metadata.env"
+          sha7="${RESOLVED_SHA:0:7}"
+          title="CloudTurbo Kernel ${SOURCE_NAME} ${RESOLVED_REF} (${sha7}) ${BUILD_VERSION}"
+          title="${title//$'\r'/}"
+          title="${title//$'\n'/ }"
+          notes="out/${TARGET_ARCH}/release-notes.md"
           cat > "$notes" <<EOF
           # ${title}
 
-          - Build version: ${build_version}
+          - Build version: ${BUILD_VERSION}
           - Build run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
-          - Source: ${source_repo}
-          - Ref: ${resolved_ref}
-          - SHA: ${resolved_sha}
+          - Source: ${SOURCE_REPO}
+          - Ref: ${RESOLVED_REF}
+          - SHA: ${RESOLVED_SHA}
           - Kernel version: ${kernel_version}
-          - Uploaded by this job: ${{ matrix.arch }} (${deb_arch})
+          - Uploaded by this job: ${TARGET_ARCH} (${deb_arch})
           - Published architectures: x86_64/amd64 and arm64 when both matrix jobs complete
           - Local version: ${localversion}
           - Includes BBRPlus, BBRv3 as \`bbr\`, Docker-ready nftables NAT, bridge netfilter, veth, overlayfs, and UFW/iptables compatibility modules.
@@ -218,13 +467,13 @@ jobs:
           Install with:
 
           \`\`\`bash
-          bash <(curl -fsSL https://git.laoker.cc/Laoke/CloudTurbo-Kernel/raw/branch/main/install.sh)
+          bash <(curl -fsSL ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/raw/branch/main/install.sh)
           \`\`\`
           EOF
           {
-            echo "tag=$tag"
-            echo "title=$title"
-            echo "notes=$notes"
+            printf 'tag=%s\n' "$RELEASE_TAG"
+            printf 'title=%s\n' "$title"
+            printf 'notes=%s\n' "$notes"
           } >> "$GITHUB_OUTPUT"
 
       - name: Publish Forgejo Release
@@ -232,80 +481,177 @@ jobs:
         shell: bash
         env:
           RELEASE_TOKEN: ${{ forgejo.token }}
+          TARGET_ARCH: ${{ matrix.arch }}
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+          RELEASE_TITLE: ${{ steps.release.outputs.title }}
+          RELEASE_NOTES_FILE: ${{ steps.release.outputs.notes }}
         run: |
           set -euo pipefail
-          set -a
+          release_json=""
+          assets_json=""
+          verify_dir=""
+          trap 'rm -rf "${release_json:-}" "${assets_json:-}" "${verify_dir:-}"' EXIT
+
+          deb_arch=""
           # shellcheck disable=SC1090
-          source "out/${{ matrix.arch }}/metadata.env"
-          set +a
-          tag="${{ steps.release.outputs.tag }}"
-          title="${{ steps.release.outputs.title }}"
-          notes="${{ steps.release.outputs.notes }}"
+          source "out/${TARGET_ARCH}/metadata.env"
+          if [[ -z "$deb_arch" ]]; then
+            echo "deb_arch missing from out/${TARGET_ARCH}/metadata.env" >&2
+            exit 1
+          fi
+          if [[ -z "${RELEASE_TOKEN:-}" ]]; then
+            echo "RELEASE_TOKEN is empty" >&2
+            exit 1
+          fi
+
           api_url="${FORGEJO_API_URL:-${GITHUB_API_URL:-${GITHUB_SERVER_URL%/}/api/v1}}"
           repo="${FORGEJO_REPOSITORY:-$GITHUB_REPOSITORY}"
           auth_header="Authorization: token ${RELEASE_TOKEN}"
           release_json="$(mktemp)"
-          notes_json="$(jq -Rs . < "$notes")"
+          assets_json="$(mktemp)"
+          notes_json="$(jq -Rs . < "$RELEASE_NOTES_FILE")"
 
-          if curl -fsSL -H "$auth_header" "$api_url/repos/$repo/releases/tags/$tag" > "$release_json"; then
-            release_id="$(jq -r '.id' "$release_json")"
+          curl_api() {
+            curl -fsSL \
+              --retry 5 \
+              --retry-all-errors \
+              --retry-delay 2 \
+              --connect-timeout 20 \
+              --max-time 300 \
+              -H "$auth_header" \
+              "$@"
+          }
+
+          http_code="$(curl -sSL \
+            --retry 5 \
+            --retry-delay 2 \
+            --connect-timeout 20 \
+            --max-time 300 \
+            -H "$auth_header" \
+            -o "$release_json" \
+            -w '%{http_code}' \
+            "$api_url/repos/$repo/releases/tags/$RELEASE_TAG")"
+
+          release_id=""
+          if [[ "$http_code" == "200" ]]; then
+            release_id="$(jq -r '.id // empty' "$release_json")"
+            if [[ ! "$release_id" =~ ^[0-9]+$ ]]; then
+              echo "Invalid existing Forgejo release id: ${release_id:-<empty>}" >&2
+              cat "$release_json" >&2
+              exit 1
+            fi
             jq -n \
-              --arg tag_name "$tag" \
+              --arg tag_name "$RELEASE_TAG" \
               --arg target_commitish "$GITHUB_SHA" \
-              --arg name "$title" \
+              --arg name "$RELEASE_TITLE" \
               --argjson body "$notes_json" \
               '{tag_name:$tag_name,target_commitish:$target_commitish,name:$name,body:$body,draft:false,prerelease:false}' \
-              | curl -fsSL -X PATCH -H "$auth_header" -H "Content-Type: application/json" \
+              | curl_api -X PATCH -H "Content-Type: application/json" \
                   --data @- "$api_url/repos/$repo/releases/$release_id" >/dev/null
-          else
-            jq -n \
-              --arg tag_name "$tag" \
+          elif [[ "$http_code" == "404" ]]; then
+            post_code="$(jq -n \
+              --arg tag_name "$RELEASE_TAG" \
               --arg target_commitish "$GITHUB_SHA" \
-              --arg name "$title" \
+              --arg name "$RELEASE_TITLE" \
               --argjson body "$notes_json" \
               '{tag_name:$tag_name,target_commitish:$target_commitish,name:$name,body:$body,draft:false,prerelease:false}' \
-              | curl -fsSL -X POST -H "$auth_header" -H "Content-Type: application/json" \
-                  --data @- "$api_url/repos/$repo/releases" > "$release_json" \
-              || curl -fsSL -H "$auth_header" "$api_url/repos/$repo/releases/tags/$tag" > "$release_json"
-            release_id="$(jq -r '.id' "$release_json")"
+              | curl -sSL \
+                  --retry 5 \
+                  --retry-delay 2 \
+                  --connect-timeout 20 \
+                  --max-time 300 \
+                  -X POST -H "$auth_header" -H "Content-Type: application/json" \
+                  -o "$release_json" -w '%{http_code}' \
+                  --data @- "$api_url/repos/$repo/releases")"
+            if [[ "$post_code" == "201" || "$post_code" == "200" ]]; then
+              release_id="$(jq -r '.id // empty' "$release_json")"
+            elif [[ "$post_code" == "409" || "$post_code" == "422" ]]; then
+              for _ in 1 2 3 4 5 6; do
+                if curl_api "$api_url/repos/$repo/releases/tags/$RELEASE_TAG" > "$release_json" 2>/dev/null; then
+                  release_id="$(jq -r '.id // empty' "$release_json")"
+                  if [[ "$release_id" =~ ^[0-9]+$ ]]; then
+                    break
+                  fi
+                fi
+                sleep 5
+              done
+            else
+              echo "Failed to create Forgejo release (HTTP ${post_code}):" >&2
+              cat "$release_json" >&2
+              exit 1
+            fi
+          else
+            echo "Unexpected HTTP ${http_code} checking Forgejo release ${RELEASE_TAG}:" >&2
+            cat "$release_json" >&2
+            exit 1
           fi
 
-          while IFS=$'\t' read -r asset_id asset_name; do
-            case "$asset_name" in
-              *_${deb_arch}.deb|MD5SUMS-${deb_arch}.txt|SHA1SUMS-${deb_arch}.txt|SHA256SUMS-${deb_arch}.txt|SHA512SUMS-${deb_arch}.txt|config-${{ matrix.arch }}|metadata-${{ matrix.arch }}.env)
-                curl -fsSL -X DELETE -H "$auth_header" "$api_url/repos/$repo/releases/$release_id/assets/$asset_id" >/dev/null || true
-                ;;
-            esac
-          done < <(curl -fsSL -H "$auth_header" "$api_url/repos/$repo/releases/$release_id/assets" | jq -r '.[] | [.id,.name] | @tsv')
+          if [[ ! "$release_id" =~ ^[0-9]+$ ]]; then
+            echo "Invalid or missing Forgejo release id: ${release_id:-<empty>}" >&2
+            cat "$release_json" >&2
+            exit 1
+          fi
 
-          cp "out/${{ matrix.arch }}/metadata.env" "out/${{ matrix.arch }}/metadata-${{ matrix.arch }}.env"
+          cp "out/${TARGET_ARCH}/metadata.env" "out/${TARGET_ARCH}/metadata-${TARGET_ARCH}.env"
           shopt -s nullglob
+          all_debs=( "out/${TARGET_ARCH}"/*_all.deb )
           assets=(
-            out/${{ matrix.arch }}/*.deb
-            out/${{ matrix.arch }}/metadata-${{ matrix.arch }}.env
-            out/${{ matrix.arch }}/config-${{ matrix.arch }}
-            out/${{ matrix.arch }}/MD5SUMS-*.txt
-            out/${{ matrix.arch }}/SHA1SUMS-*.txt
-            out/${{ matrix.arch }}/SHA256SUMS-*.txt
-            out/${{ matrix.arch }}/SHA512SUMS-*.txt
+            "out/${TARGET_ARCH}"/*.deb
+            "out/${TARGET_ARCH}/metadata-${TARGET_ARCH}.env"
+            "out/${TARGET_ARCH}/config-${TARGET_ARCH}"
+            "out/${TARGET_ARCH}/MD5SUMS-${deb_arch}.txt"
+            "out/${TARGET_ARCH}/SHA1SUMS-${deb_arch}.txt"
+            "out/${TARGET_ARCH}/SHA256SUMS-${deb_arch}.txt"
+            "out/${TARGET_ARCH}/SHA512SUMS-${deb_arch}.txt"
           )
+
+          curl_api "$api_url/repos/$repo/releases/$release_id/assets" > "$assets_json"
+          asset_rows="$(jq -r '(. // [])[] | [.id, .name] | @tsv' "$assets_json")"
+          if [[ -n "$asset_rows" ]]; then
+            while IFS=$'\t' read -r asset_id asset_name; do
+              [[ -z "$asset_id" ]] && continue
+              case "$asset_name" in
+                *_"${deb_arch}".deb|"MD5SUMS-${deb_arch}.txt"|"SHA1SUMS-${deb_arch}.txt"|"SHA256SUMS-${deb_arch}.txt"|"SHA512SUMS-${deb_arch}.txt"|"config-${TARGET_ARCH}"|"metadata-${TARGET_ARCH}.env")
+                  curl_api -X DELETE "$api_url/repos/$repo/releases/$release_id/assets/$asset_id" >/dev/null
+                  ;;
+                *_all.deb)
+                  if [[ ${#all_debs[@]} -gt 0 ]]; then
+                    curl_api -X DELETE "$api_url/repos/$repo/releases/$release_id/assets/$asset_id" >/dev/null || true
+                  fi
+                  ;;
+              esac
+            done <<< "$asset_rows"
+          fi
+
           for asset in "${assets[@]}"; do
+            if [[ ! -f "$asset" ]]; then
+              echo "Missing expected release asset: $asset" >&2
+              exit 1
+            fi
             name="$(basename "$asset")"
-            curl -fsSL -X POST -H "$auth_header" \
+            encoded_name="$(printf '%s' "$name" | jq -sRr @uri)"
+            curl_api -X POST \
               -F "attachment=@${asset}" \
-              "$api_url/repos/$repo/releases/$release_id/assets?name=$name" >/dev/null
+              "$api_url/repos/$repo/releases/$release_id/assets?name=${encoded_name}" >/dev/null
           done
 
           verify_dir="$(mktemp -d)"
-          curl -fsSL -H "$auth_header" "$api_url/repos/$repo/releases/$release_id/assets" \
-            | jq -r --arg deb_arch "$deb_arch" '.[] | select(.name | test("(_"+$deb_arch+"\\.deb$)|(SUMS-"+$deb_arch+"\\.txt$)")) | [.name,.browser_download_url] | @tsv' \
-            | while IFS=$'\t' read -r name url; do
-                curl -fsSL -H "$auth_header" "$url" -o "$verify_dir/$name"
-              done
+          curl_api "$api_url/repos/$repo/releases/$release_id/assets" > "$assets_json"
+          download_rows="$(jq -r --arg deb_arch "$deb_arch" \
+            '(. // [])[] | select(.name | test("(_" + $deb_arch + "\\.deb$)|(_all\\.deb$)|(^(MD5|SHA1|SHA256|SHA512)SUMS-" + $deb_arch + "\\.txt$)")) | [.name, .browser_download_url] | @tsv' \
+            "$assets_json")"
+          if [[ -z "$download_rows" ]]; then
+            echo "No uploaded assets found for verification (deb_arch=${deb_arch})" >&2
+            exit 1
+          fi
+          while IFS=$'\t' read -r name url; do
+            [[ -z "$name" || -z "$url" ]] && continue
+            curl_api "$url" -o "$verify_dir/$name"
+          done <<< "$download_rows"
           (
             cd "$verify_dir"
-            md5sum -c "MD5SUMS-${deb_arch}.txt"
-            sha1sum -c "SHA1SUMS-${deb_arch}.txt"
-            sha256sum -c "SHA256SUMS-${deb_arch}.txt"
-            sha512sum -c "SHA512SUMS-${deb_arch}.txt"
+            md5sum -c --strict "MD5SUMS-${deb_arch}.txt"
+            sha1sum -c --strict "SHA1SUMS-${deb_arch}.txt"
+            sha256sum -c --strict "SHA256SUMS-${deb_arch}.txt"
+            sha512sum -c --strict "SHA512SUMS-${deb_arch}.txt"
           )

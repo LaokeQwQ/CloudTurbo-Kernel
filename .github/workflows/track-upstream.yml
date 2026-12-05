@@ -17,90 +17,127 @@ jobs:
   track:
     name: Resolve upstream heads
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
-      - name: Checkout dev branch
+      - name: Checkout main branch
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Checkout dev branch for state
         uses: actions/checkout@v4
         with:
           ref: dev
-          fetch-depth: 0
+          path: state-branch
+          fetch-depth: 1
 
-      - name: Install tools
-        run: sudo apt-get update && sudo apt-get install -y jq git
+      - name: Ensure required tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v jq >/dev/null 2>&1 || ! command -v git >/dev/null 2>&1; then
+            sudo DEBIAN_FRONTEND=noninteractive apt-get update
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y jq git
+          fi
 
       - name: Resolve XanMod
         id: xanmod
         shell: bash
-        run: bash scripts/resolve-upstream.sh xanmod auto
+        run: |
+          set -euo pipefail
+          xanmod_ref="auto"
+          if [[ -f state-branch/state/upstream.json ]]; then
+            xanmod_ref="$(jq -r '(.xanmod.ref // "") | if . == "" then "auto" else . end' state-branch/state/upstream.json)"
+          fi
+          bash scripts/resolve-upstream.sh xanmod "$xanmod_ref"
 
-      - name: Resolve Debian
-        id: debian
-        shell: bash
-        run: bash scripts/resolve-upstream.sh debian auto
-
-      - name: Update upstream state
+      - name: Check upstream state
         id: update
         shell: bash
+        env:
+          RESOLVED_REF: ${{ steps.xanmod.outputs.resolved_ref }}
+          RESOLVED_SHA: ${{ steps.xanmod.outputs.resolved_sha }}
         run: |
-          old_xanmod_sha="$(jq -r '.xanmod.sha // ""' state/upstream.json)"
-          old_debian_sha="$(jq -r '.debian.sha // ""' state/upstream.json)"
-          tmp="$(mktemp)"
-          jq \
-            --arg xr "${{ steps.xanmod.outputs.resolved_ref }}" \
-            --arg xs "${{ steps.xanmod.outputs.resolved_sha }}" \
-            --arg dr "${{ steps.debian.outputs.resolved_ref }}" \
-            --arg ds "${{ steps.debian.outputs.resolved_sha }}" \
-            '.xanmod.resolved_ref = $xr
-             | .xanmod.sha = $xs
-             | .debian.resolved_ref = $dr
-             | .debian.sha = $ds' \
-            state/upstream.json > "$tmp"
-          mv "$tmp" state/upstream.json
-
-          changed=false
-          xanmod_changed=false
-          debian_changed=false
-          if [[ "$old_xanmod_sha" != "${{ steps.xanmod.outputs.resolved_sha }}" ]]; then
-            changed=true
-            xanmod_changed=true
+          set -euo pipefail
+          if [[ ! "$RESOLVED_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "invalid resolved SHA: $RESOLVED_SHA" >&2
+            exit 2
           fi
-          if [[ "$old_debian_sha" != "${{ steps.debian.outputs.resolved_sha }}" ]]; then
-            changed=true
-            debian_changed=true
+          if [[ -z "$RESOLVED_REF" || "$RESOLVED_REF" == *$'\n'* || "$RESOLVED_REF" == *$'\r'* ]]; then
+            echo "invalid resolved ref: $RESOLVED_REF" >&2
+            exit 3
           fi
-          echo "changed=$changed" >> "$GITHUB_OUTPUT"
-          echo "xanmod_changed=$xanmod_changed" >> "$GITHUB_OUTPUT"
-          echo "debian_changed=$debian_changed" >> "$GITHUB_OUTPUT"
 
-      - name: Commit state update
-        if: steps.update.outputs.changed == 'true'
-        shell: bash
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add state/upstream.json
-          git commit -m "chore: track upstream kernel update"
-          git push origin HEAD:dev
+          old_xanmod_sha=""
+          if [[ -f state-branch/state/upstream.json ]]; then
+            old_xanmod_sha="$(jq -r '.xanmod.sha // ""' state-branch/state/upstream.json)"
+          fi
+
+          changed="false"
+          xanmod_changed="false"
+          if [[ "$old_xanmod_sha" != "$RESOLVED_SHA" ]]; then
+            changed="true"
+            xanmod_changed="true"
+          fi
+          {
+            printf 'changed=%s\n' "$changed"
+            printf 'xanmod_changed=%s\n' "$xanmod_changed"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Dispatch XanMod build
         if: steps.update.outputs.xanmod_changed == 'true'
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RESOLVED_REF: ${{ steps.xanmod.outputs.resolved_ref }}
         run: |
-          gh workflow run build-kernel.yml --ref dev \
+          set -euo pipefail
+          gh workflow run build-kernel.yml --ref main \
             -f source=xanmod \
-            -f kernel_ref=auto \
+            -f kernel_ref="$RESOLVED_REF" \
             -f arch=both \
             -f build_debs=true \
             -f publish_release=true
 
-      - name: Dispatch Debian build
-        if: steps.update.outputs.debian_changed == 'true'
+      - name: Commit state update to dev
+        if: steps.update.outputs.changed == 'true'
+        shell: bash
         env:
-          GH_TOKEN: ${{ github.token }}
+          SOURCE_REPO: ${{ steps.xanmod.outputs.source_repo }}
+          RESOLVED_REF: ${{ steps.xanmod.outputs.resolved_ref }}
+          RESOLVED_SHA: ${{ steps.xanmod.outputs.resolved_sha }}
         run: |
-          gh workflow run build-kernel.yml --ref dev \
-            -f source=debian \
-            -f kernel_ref=auto \
-            -f arch=both \
-            -f build_debs=true \
-            -f publish_release=true
+          set -euo pipefail
+          tmp=""
+          trap 'rm -f "${tmp:-}"' EXIT
+
+          git -C state-branch config user.name "github-actions[bot]"
+          git -C state-branch config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C state-branch pull --rebase origin dev
+
+          tmp="$(mktemp)"
+          mkdir -p state-branch/state
+          if [[ -f state-branch/state/upstream.json ]]; then
+            jq \
+              --arg repo "$SOURCE_REPO" \
+              --arg xr "$RESOLVED_REF" \
+              --arg xs "$RESOLVED_SHA" \
+              '.xanmod = ((.xanmod // {}) + {repo: $repo, ref: (.xanmod.ref // "auto"), resolved_ref: $xr, sha: $xs}) | del(.debian)' \
+              state-branch/state/upstream.json > "$tmp"
+          else
+            jq -n \
+              --arg repo "$SOURCE_REPO" \
+              --arg xr "$RESOLVED_REF" \
+              --arg xs "$RESOLVED_SHA" \
+              '{xanmod: {repo: $repo, ref: "auto", resolved_ref: $xr, sha: $xs}}' > "$tmp"
+          fi
+          mv "$tmp" state-branch/state/upstream.json
+
+          git -C state-branch add state/upstream.json
+          if ! git -C state-branch diff --cached --quiet; then
+            git -C state-branch commit -m "chore: track upstream kernel update (${RESOLVED_REF} ${RESOLVED_SHA:0:7})"
+            git -C state-branch pull --rebase origin dev
+            git -C state-branch push origin HEAD:dev
+          fi
