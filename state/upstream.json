@@ -3,12 +3,6 @@
     "repo": "https://gitlab.com/xanmod/linux.git",
     "ref": "auto",
     "resolved_ref": "7.3",
-    "sha": "31976b6e8f801060078d0a9f2cb2e1ce3a4e37c0"
-  },
-  "debian": {
-    "repo": "https://salsa.debian.org/kernel-team/linux.git",
-    "ref": "debian/latest",
-    "resolved_ref": "debian/latest",
-    "sha": "25f6cab6bb60d96890d0a9f38e130c06a397944d"
+    "sha": "a2c184cb6f94726e03d922ddaa8116ed44ca7c80"
   }
 }
